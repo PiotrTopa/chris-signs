@@ -23,3 +23,14 @@ Results 2026-12-19 (logs f6cc0ebf, 19f53e16: traffic following in the adjacent l
 
 Lane guard, per frame, against the same rule applied to the ground truth: lane not free -> reported clear in
 1-8 % of frames; lane free -> blocked in 0-13 % on the quiet log (the busy logs have too few free frames to say).
+
+## Through the full stack (2026-12-19)
+
+roadsense + chris-integrator running on the car phone (bench, live front camera), integrator source
+`{"kind":"camera_objects","id":"ring_rear_left","mount":{"x_m":1.09,"y_m":0.12,"yaw_deg":153.4}}`, the recorded ego
+speed fed as `motion` by `feedsample.py` on the phone (it also logs `/v2/tracks`), and on poco2
+`lanecamd --images av2/small-f6cc0ebf/ring_rear_left ... --realtime --post http://10.42.0.1:8090/v2/vehicle`.
+184 scans posted (11.5 Hz), all accepted; the integrator assigned 1178 of 1214 detections to tracks. Its tracks behind
+the car against the ground truth (vehicle centres): 60 % within 6 m of a real vehicle; of those, along-track error
+median abs 0.8 m (0-15 m behind), 2.0 m (15-30 m), 2.8 m (30-80 m); across 0.1-1.2 m; relative speed 0.9 m/s.
+The integrator derives the velocity itself and does not use lanecamd's.

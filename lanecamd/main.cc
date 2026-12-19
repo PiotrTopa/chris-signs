@@ -13,6 +13,7 @@
 //   ... --mount 2.0,0.95,172 --side left   adds the lane guard (key "lane_guard": clear | closing | occupied)
 //   lanecamd --image road.jpg ...        one picture instead of the camera (detector check), prints the boxes
 //   lanecamd --images DIR ...            a recorded sequence of <timestamp_ns>.jpg through detector and tracker
+//   ... --realtime --post URL            the same at the recorded pace, posted like a live camera (integration test)
 //
 // Build (no CMake target yet), on a phone with the ncnn tree N of roadsense scripts/build-ncnn.sh, B = N/build:
 //   g++ -O2 -mcpu=native -std=c++17 -fopenmp -isystem N/src -isystem B/src lanecamd/main.cc -o lanecamd B/src/libncnn.a \
@@ -61,7 +62,7 @@ struct Options {
     double height = 0.9, pitch_deg = 0;        // lens above the road (m), boresight below the horizon (deg)
     double roi_top = -1;                       // first row of the analysed band as a share of the height (-1: centred)
     double thr = 0.30, nms = 0.5, max_hz = 15, max_range = 60;
-    bool print = false, verbose = false;
+    bool print = false, verbose = false, realtime = false;
     // Lane guard: the camera's place in the car (ISO 8855: origin under the rear axle, x forward, y left; yaw of the
     // boresight, 180 = straight back) and the adjacent lane it watches.
     double mount_x = 0, mount_y = 0, mount_yaw_deg = 180;
@@ -534,6 +535,7 @@ int main(int argc, char **argv) {
         else if (a == "--side") o.side = val();
         else if (a == "--guard-ttc") o.guard_ttc = atof(val());
         else if (a == "--print") o.print = true;
+        else if (a == "--realtime") o.realtime = true;
         else if (a == "--verbose") o.verbose = true;
         else { fprintf(stderr, "lanecamd: unknown option %s (see the head of lanecamd/main.cc)\n", a.c_str()); return 2; }
     }
@@ -580,6 +582,11 @@ int main(int argc, char **argv) {
         LaneGuard lg;
         std::vector<uint8_t> j;
         double det_sum = 0;
+        Poster poster;                     // --realtime --post URL: the sequence at its recorded pace into the integrator
+        const bool posting = !o.post.empty() && poster.set(o.post);
+        const int64_t wall0 = mono_us();
+        long long ts0 = 0;
+        signal(SIGPIPE, SIG_IGN);
         for (const std::string &nm : names) {
             FILE *f = fopen((o.images + "/" + nm).c_str(), "rb");
             if (!f) continue;
@@ -589,6 +596,12 @@ int main(int argc, char **argv) {
             fclose(f);
             if (!decode_rgb(j.data(), j.size(), rgb, w, h)) continue;
             const long long ts = atoll(nm.c_str());
+            if (!ts0) ts0 = ts;
+            if (o.realtime) {
+                const int64_t due = wall0 + (ts - ts0) / 1000, now = mono_us();
+                if (now > due + 40000) continue;          // behind: this frame is skipped, as a live camera's would be
+                if (due > now) usleep(useconds_t(due - now));
+            }
             const auto t0 = Clock::now();
             det.run(rgb.data(), w, h, dets, &by, &bh);
             const double det_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
@@ -596,8 +609,10 @@ int main(int argc, char **argv) {
             tracker.update(dets, w, h, o, ts / 1000);
             const Guard g = lg.update(o, tracker.tracks(), ts / 1000);
             printf("%lld\t%s\n", ts, objects_json(o, tracker.tracks(), 0, 0, det_ms, true, o.side.empty() ? nullptr : &g).c_str());
+            if (posting) poster.post(objects_json(o, tracker.tracks(), det_ms, 0, det_ms, false, o.side.empty() ? nullptr : &g));
         }
-        fprintf(stderr, "lanecamd: %zu images, det %.1f ms mean\n", names.size(), names.empty() ? 0 : det_sum / names.size());
+        fprintf(stderr, "lanecamd: %zu images, det %.1f ms mean, posted %llu ok / %llu failed\n", names.size(), names.empty() ? 0 : det_sum / names.size(),
+                (unsigned long long)poster.ok, (unsigned long long)poster.failed);
         return 0;
     }
 

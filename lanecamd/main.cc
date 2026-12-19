@@ -10,6 +10,7 @@
 // newest frame / message in --rundir (lanecam-<name>.jpg, lanecam-<name>.json) for looking at it.
 //
 //   lanecamd --camera 10.42.0.172 --name lane_l --focal 600 --height 0.9 --pitch 5 --models DIR
+//   ... --mount 2.0,0.95,172 --side left   adds the lane guard (key "lane_guard": clear | closing | occupied)
 //   lanecamd --image road.jpg ...        one picture instead of the camera (detector check), prints the boxes
 //   lanecamd --images DIR ...            a recorded sequence of <timestamp_ns>.jpg through detector and tracker
 //
@@ -61,6 +62,13 @@ struct Options {
     double roi_top = -1;                       // first row of the analysed band as a share of the height (-1: centred)
     double thr = 0.30, nms = 0.5, max_hz = 15, max_range = 60;
     bool print = false, verbose = false;
+    // Lane guard: the camera's place in the car (ISO 8855: origin under the rear axle, x forward, y left; yaw of the
+    // boresight, 180 = straight back) and the adjacent lane it watches.
+    double mount_x = 0, mount_y = 0, mount_yaw_deg = 180;
+    std::string side;                          // "left" | "right"; empty: no lane guard
+    double lane_near = 1.4, lane_far = 5.0;    // the adjacent lane, m from the car's centre line
+    double zone_front = 3.0, zone_rear = -6.0; // "occupied": a vehicle between these x (car frame)
+    double guard_range = 40, guard_ttc = 4.0;  // "closing": further back, reaching the zone within guard_ttc s
 };
 
 // ── JPEG -> RGB ──────────────────────────────────────────────────────────────────────────────────────────────
@@ -257,12 +265,21 @@ Ground ground(const Det &d, int w, int h, const Options &o) {
     return {along <= o.max_range, along, lateral, (d.x1 - d.x0) / slant * std::hypot(along, o.height)};
 }
 
+// A track keeps three things apart, because they have very different quality in one camera:
+//   bearing   from the box centre: good at any range                       (alpha-beta filter)
+//   size      K = range x box height in px, a constant of the object: learnt from the flat-ground range of the
+//             bottom edge, weighted towards the near (accurate) measurements; range = K / height afterwards
+//   closing   range rate = -range x d(ln height)/dt from a line fit over the last 0.8 s: the box grows as it nears.
+//             Differencing the ground range instead is several times noisier.
 struct Track {
     int id, cls, hits = 1, missed = 0;
     Det box;
-    double x, y, vx = 0, vy = 0, width, score;
-    bool has_pos;
-    int64_t t_us;
+    double x = 0, y = 0, vx = 0, vy = 0, width = 0, score = 0;
+    bool has_pos = false;
+    int64_t t_us = 0;
+    double bear = 0, bear_rate = 0, K = 0, Kw = 0, range_rate = 0;
+    int nbear = 0;
+    std::vector<std::pair<double, double>> hist;   // (t s, ln box height) of boxes not cut by the frame
 };
 
 class Tracker {
@@ -279,27 +296,15 @@ public:
             }
             if (best < 0) { ++t.missed; continue; }
             used[best] = 1;
-            const Det &d = dets[best];
-            const Ground g = ground(d, w, h, o);
-            const double dt = (t_us - t.t_us) / 1e6;
-            if (g.ok && t.has_pos && dt > 1e-3 && dt < 1.0) {
-                // alpha-beta filter on the ground position; the gains settle from "trust the measurement" to smooth
-                const double a = std::max(0.35, 1.0 / t.hits), b = std::max(0.08, 0.5 / t.hits);
-                const double px = t.x + t.vx * dt, py = t.y + t.vy * dt, rx = g.x - px, ry = g.y - py;
-                t.x = px + a * rx, t.y = py + a * ry;
-                t.vx += b * rx / dt, t.vy += b * ry / dt;
-                t.width += 0.3 * (g.width - t.width);
-            } else if (g.ok) {
-                t.x = g.x, t.y = g.y, t.width = g.width, t.vx = t.vy = 0, t.hits = 0;
-            }
-            t.has_pos = g.ok;
-            t.box = d, t.cls = d.cls, t.score = d.score, t.t_us = t_us, t.missed = 0;
+            measure(t, dets[best], w, h, o, t_us);
+            t.missed = 0;
             ++t.hits;
         }
         for (size_t i = 0; i < dets.size(); ++i) {
             if (used[i]) continue;
-            const Ground g = ground(dets[i], w, h, o);
-            Track t{next_id_++, dets[i].cls, 1, 0, dets[i], g.x, g.y, 0, 0, g.width, dets[i].score, g.ok, t_us};
+            Track t;
+            t.id = next_id_++;
+            measure(t, dets[i], w, h, o, t_us);
             tracks_.push_back(t);
         }
         tracks_.erase(std::remove_if(tracks_.begin(), tracks_.end(), [](const Track &t) { return t.missed > 4; }), tracks_.end());
@@ -307,11 +312,97 @@ public:
     const std::vector<Track> &tracks() const { return tracks_; }
 
 private:
+    static void measure(Track &t, const Det &d, int w, int h, const Options &o, int64_t t_us) {
+        const double dt = t.t_us ? (t_us - t.t_us) / 1e6 : 0, ts = t_us / 1e6;
+        const Ground g = ground(d, w, h, o);
+        const bool whole = d.y0 > 1 && d.y1 < h - 2;          // top and bottom edge both in the picture
+        const double hpx = d.y1 - d.y0;
+        t.box = d, t.cls = d.cls, t.score = d.score, t.t_us = t_us;
+        if (dt > 1.0) t.nbear = 0, t.hist.clear();
+        if (g.ok) {
+            const double rg = std::hypot(g.x, g.y), b = std::atan2(g.y, g.x);
+            if (!t.nbear) t.bear = b, t.bear_rate = 0;
+            else if (dt > 1e-3) {
+                const double a = std::max(0.4, 1.0 / (t.nbear + 1)), be = std::max(0.1, 0.5 / (t.nbear + 1));
+                const double pb = t.bear + t.bear_rate * dt, res = b - pb;
+                t.bear = pb + a * res, t.bear_rate += be * res / dt;
+            }
+            ++t.nbear;
+            const double wk = 1.0 / ((1 + rg * rg / 100) * (1 + rg * rg / 100));   // ground range error grows with range^2
+            t.K = (t.K * t.Kw + rg * hpx * wk) / (t.Kw + wk);
+            t.Kw = std::min(t.Kw + wk, 3.0);                                      // keeps adapting slowly
+            t.width = t.width > 0 ? t.width + 0.3 * (g.width - t.width) : g.width;
+        }
+        if (whole) {
+            t.hist.emplace_back(ts, std::log(hpx));
+            while (t.hist.size() > 2 && ts - t.hist.front().first > 0.8) t.hist.erase(t.hist.begin());
+        }
+        double slope = 0;
+        bool have_slope = false;
+        if (t.hist.size() >= 4 && t.hist.back().first - t.hist.front().first >= 0.25) {
+            double mt = 0, my = 0, stt = 0, sty = 0;
+            for (auto &p : t.hist) mt += p.first, my += p.second;
+            mt /= t.hist.size(), my /= t.hist.size();
+            for (auto &p : t.hist) stt += (p.first - mt) * (p.first - mt), sty += (p.first - mt) * (p.second - my);
+            slope = sty / stt, have_slope = true;
+        }
+        t.has_pos = g.ok && t.Kw > 0 && hpx > 4;
+        if (!t.has_pos) return;
+        const double r = whole ? t.K / hpx : std::hypot(g.x, g.y);
+        t.range_rate = have_slope ? -r * slope : 0;
+        const double cb = std::cos(t.bear), sb = std::sin(t.bear);
+        t.x = r * cb, t.y = r * sb;
+        t.vx = t.range_rate * cb - r * t.bear_rate * sb;
+        t.vy = t.range_rate * sb + r * t.bear_rate * cb;
+        if (!have_slope) t.hits = std::min(t.hits, 1);   // no velocity yet: not reported
+    }
     std::vector<Track> tracks_;
     int next_id_ = 1;
 };
 
-std::string objects_json(const Options &o, const std::vector<Track> &tr, double age_ms, uint32_t seq, double det_ms, bool with_boxes) {
+
+// ── lane guard ───────────────────────────────────────────────────────────────────────────────────────────────
+// Is the adjacent lane free for a lane change? occupied: a vehicle beside / just behind; closing: one further back
+// that reaches that zone within guard_ttc seconds at its present closing speed; clear otherwise. A state is held
+// for 0.5 s so that one missed detection does not flicker it.
+struct Guard { const char *state = "clear"; int id = 0; double x = 0, y = 0, closing = 0, ttc = -1; };
+class LaneGuard {
+public:
+    Guard update(const Options &o, const std::vector<Track> &tr, int64_t t_us) {
+        const double yaw = o.mount_yaw_deg * M_PI / 180, c = std::cos(yaw), sn = std::sin(yaw), sign = o.side == "right" ? -1 : 1;
+        Guard g;
+        int rank = 0;
+        for (const Track &t : tr) {
+            if (t.missed || !t.has_pos || t.hits < 3) continue;
+            const double X = o.mount_x + t.x * c - t.y * sn, Y = (o.mount_y + t.x * sn + t.y * c) * sign;
+            const double VX = t.vx * c - t.vy * sn;                       // > 0: catching up with us
+            if (Y < o.lane_near || Y > o.lane_far || X > o.zone_front || X < -o.guard_range) continue;
+            int r = 0;
+            double ttc = -1;
+            if (X >= o.zone_rear) r = 2;
+            else if (VX > 0.5 && (ttc = (o.zone_rear - X) / VX) <= o.guard_ttc) r = 1;
+            if (r > rank || (r == rank && r && X > g.x)) rank = r, g.id = t.id, g.x = X, g.y = Y * sign, g.closing = VX, g.ttc = ttc;
+        }
+        if (rank) held_ = g, held_rank_ = rank, held_until_ = t_us + 500000;
+        else if (t_us < held_until_) g = held_, rank = held_rank_;
+        g.state = rank == 2 ? "occupied" : rank == 1 ? "closing" : "clear";
+        return g;
+    }
+
+private:
+    Guard held_;
+    int held_rank_ = 0;
+    int64_t held_until_ = 0;
+};
+std::string guard_json(const Options &o, const Guard &g) {
+    char b[240];
+    if (!strcmp(g.state, "clear")) snprintf(b, sizeof b, "{\"side\":\"%s\",\"state\":\"clear\"}", o.side.c_str());
+    else snprintf(b, sizeof b, "{\"side\":\"%s\",\"state\":\"%s\",\"id\":%d,\"x_m\":%.1f,\"y_m\":%.1f,\"closing_mps\":%.1f,\"ttc_s\":%s}", o.side.c_str(), g.state,
+                  g.id, g.x, g.y, g.closing, g.ttc >= 0 ? std::to_string(g.ttc).substr(0, 4).c_str() : "null");
+    return b;
+}
+
+std::string objects_json(const Options &o, const std::vector<Track> &tr, double age_ms, uint32_t seq, double det_ms, bool with_boxes, const Guard *guard = nullptr) {
     char b[320];
     snprintf(b, sizeof b, "{\"type\":\"objects\",\"sensor\":\"%s\",\"kind\":\"camera\",\"tracked\":true,\"source\":\"lanecamd\",\"age_ms\":%.0f,\"frame_seq\":%u,\"det_ms\":%.1f,\"objects\":[",
              o.name.c_str(), age_ms, seq, det_ms);
@@ -329,7 +420,9 @@ std::string objects_json(const Options &o, const std::vector<Track> &tr, double 
         s += "}";
         first = false;
     }
-    return s + "]}";
+    s += "]";
+    if (guard) s += ",\"lane_guard\":" + guard_json(o, *guard);   // extra key: the vehicle input API ignores it
+    return s + "}";
 }
 
 // ── output ───────────────────────────────────────────────────────────────────────────────────────────────────
@@ -437,6 +530,9 @@ int main(int argc, char **argv) {
         else if (a == "--thr") o.thr = atof(val());
         else if (a == "--max-hz") o.max_hz = atof(val());
         else if (a == "--max-range") o.max_range = atof(val());
+        else if (a == "--mount") { if (sscanf(val(), "%lf,%lf,%lf", &o.mount_x, &o.mount_y, &o.mount_yaw_deg) != 3) { fprintf(stderr, "lanecamd: --mount x,y,yaw_deg\n"); return 2; } }
+        else if (a == "--side") o.side = val();
+        else if (a == "--guard-ttc") o.guard_ttc = atof(val());
         else if (a == "--print") o.print = true;
         else if (a == "--verbose") o.verbose = true;
         else { fprintf(stderr, "lanecamd: unknown option %s (see the head of lanecamd/main.cc)\n", a.c_str()); return 2; }
@@ -481,6 +577,7 @@ int main(int argc, char **argv) {
         }
         std::sort(names.begin(), names.end());
         Tracker tracker;
+        LaneGuard lg;
         std::vector<uint8_t> j;
         double det_sum = 0;
         for (const std::string &nm : names) {
@@ -497,7 +594,8 @@ int main(int argc, char **argv) {
             const double det_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
             det_sum += det_ms;
             tracker.update(dets, w, h, o, ts / 1000);
-            printf("%lld\t%s\n", ts, objects_json(o, tracker.tracks(), 0, 0, det_ms, true).c_str());
+            const Guard g = lg.update(o, tracker.tracks(), ts / 1000);
+            printf("%lld\t%s\n", ts, objects_json(o, tracker.tracks(), 0, 0, det_ms, true, o.side.empty() ? nullptr : &g).c_str());
         }
         fprintf(stderr, "lanecamd: %zu images, det %.1f ms mean\n", names.size(), names.empty() ? 0 : det_sum / names.size());
         return 0;
@@ -511,6 +609,8 @@ int main(int argc, char **argv) {
     Poster poster;
     const bool posting = !o.post.empty() && poster.set(o.post);
     Tracker tracker;
+    LaneGuard lg;
+    Guard guard;
     Frame fr;
     uint64_t analysed = 0, bad = 0, last_frames = 0, last_analysed = 0;
     double det_sum = 0, age_sum = 0;
@@ -529,14 +629,16 @@ int main(int argc, char **argv) {
             const double det_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
             tracker.update(dets, w, h, o, fr.t_capture_us);
             const double age_ms = (mono_us() - fr.t_capture_us) / 1000.0;
-            const std::string msg = objects_json(o, tracker.tracks(), age_ms, fr.seq, det_ms, false);
+            guard = lg.update(o, tracker.tracks(), fr.t_capture_us);
+            const Guard *gp = o.side.empty() ? nullptr : &guard;
+            const std::string msg = objects_json(o, tracker.tracks(), age_ms, fr.seq, det_ms, false, gp);
             if (o.print) puts(msg.c_str()), fflush(stdout);
             if (posting) poster.post(msg);
             ++analysed, det_sum += det_ms, age_sum += age_ms;
             if (mono_us() - t_files >= 500000) {   // twice a second: the picture and what was seen in it
                 t_files = mono_us();
                 write_atomic(o.rundir + "/lanecam-" + o.name + ".jpg", fr.jpeg.data(), fr.jpeg.size());
-                const std::string dbg = objects_json(o, tracker.tracks(), age_ms, fr.seq, det_ms, true);
+                const std::string dbg = objects_json(o, tracker.tracks(), age_ms, fr.seq, det_ms, true, gp);
                 write_atomic(o.rundir + "/lanecam-" + o.name + ".json", dbg.data(), dbg.size());
             }
         }
@@ -544,8 +646,8 @@ int main(int argc, char **argv) {
         if (now - t_stats >= 10000000) {
             const double dt = (now - t_stats) / 1e6;
             const uint64_t n = analysed - last_analysed;
-            fprintf(stderr, "lanecamd: camera %.1f fps, analysed %.1f Hz, det %.1f ms, age at output %.0f ms, tracks %zu, bad jpeg %llu%s",
-                    (cam.frames - last_frames) / dt, n / dt, n ? det_sum / n : 0, n ? age_sum / n : 0, tracker.tracks().size(), (unsigned long long)bad,
+            fprintf(stderr, "lanecamd: camera %.1f fps, analysed %.1f Hz, det %.1f ms, age at output %.0f ms, tracks %zu, guard %s, bad jpeg %llu%s",
+                    (cam.frames - last_frames) / dt, n / dt, n ? det_sum / n : 0, n ? age_sum / n : 0, tracker.tracks().size(), o.side.empty() ? "off" : guard.state, (unsigned long long)bad,
                     posting ? "" : "\n");
             if (posting) fprintf(stderr, ", posted %llu ok / %llu failed%s%s\n", (unsigned long long)poster.ok, (unsigned long long)poster.failed,
                                  poster.last_error.empty() ? "" : ": ", poster.last_error.substr(0, 80).c_str());
